@@ -1,0 +1,62 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    @apply border-border-default;
+  }
+  
+  body {
+    @apply bg-bg-base text-text-primary;
+    font-family: 'Inter', 'Segoe UI', system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  code {
+    font-family: 'Fira Code', 'Courier New', monospace;
+  }
+}
+
+@layer components {
+  .card {
+    @apply bg-bg-surface rounded-lg shadow-card border border-border-default p-6;
+  }
+
+  .metric-card {
+    @apply card hover:shadow-lg transition-shadow;
+  }
+
+  .topology-container {
+    @apply w-full h-full min-h-[600px] bg-white rounded-lg border border-border-default;
+  }
+}
+
+/* Smooth transitions for topology updates */
+.cytoscape-node {
+  transition: border-color 0.3s ease, border-width 0.3s ease;
+}
+
+.cytoscape-edge {
+  transition: line-color 0.3s ease, width 0.3s ease;
+}
+
+/* Scrollbar styling */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  @apply bg-gray-100;
+}
+
+::-webkit-scrollbar-thumb {
+  @apply bg-gray-300 rounded-full;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  @apply bg-gray-400;
+}
+

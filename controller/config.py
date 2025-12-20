@@ -8,11 +8,11 @@ Modify these values to change system behavior.
 # =============================================================================
 # BACKEND CONNECTION
 # =============================================================================
-# WebSocket server address where the Backend API listens
-# The Backend team should provide these values
+# REST API server address where the FastAPI Backend listens
+# Backend runs on port 8000 by default
 BACKEND_HOST = "localhost"
-BACKEND_PORT = 8765
-BACKEND_ENABLED = False  # Set to True when Backend is ready
+BACKEND_PORT = 8000
+BACKEND_ENABLED = True  # Backend integration enabled
 
 # =============================================================================
 # CONTROLLER SETTINGS
@@ -30,12 +30,14 @@ FLOW_HARD_TIMEOUT = 300
 # AI SETTINGS
 # =============================================================================
 # Enable/disable AI modules (set to False for testing without AI)
-SENTINEL_ENABLED = False  # Security AI - set True when model is ready
-NAVIGATOR_ENABLED = False  # Routing AI - set True when model is ready
+SENTINEL_ENABLED = True   # Security AI - DDoS detection
+NAVIGATOR_ENABLED = True  # Routing AI - Q-Learning path optimization
 
-# Path to trained model files (Security team provides these)
+# Path to trained model files
 SENTINEL_MODEL_PATH = "../ai_models/sentinel_model.joblib"
-NAVIGATOR_MODEL_PATH = "../ai_models/navigator_model.joblib"
+SENTINEL_CLASSIFIER_PATH = "../ai_models/sentinel_classifier.joblib"
+SENTINEL_SCALER_PATH = "../ai_models/sentinel_scaler.joblib"  # Add this line
+NAVIGATOR_MODEL_PATH = "../ai_models/navigator_model.joblib"  # Q-table saved here
 
 # =============================================================================
 # DEMO / PRESENTATION SETTINGS

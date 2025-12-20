@@ -54,12 +54,18 @@ class SentinetController(app_manager.RyuApp):
         self.mac_to_port = {}      # {dpid: {mac: port}}
         self.datapaths = {}        # {dpid: datapath} - connected switches
         self.flow_stats = {}       # {dpid: [flow_stats]} - latest stats per switch
+        self.prev_stats = {}       # {(dpid, src, dst): (packets, bytes, time)} - for delta calculation
         
         # =================================================================
         # AI Models
         # =================================================================
         self.sentinel = SentinelAI()
         self.navigator = NavigatorAI()
+        
+        # Initialize Navigator with topology (for Q-Learning routing)
+        if NAVIGATOR_ENABLED:
+            self.navigator.initialize_topology(TOPOLOGY)
+        
         self.logger.info(f"[AI] Sentinel: {self.sentinel.get_status()}")
         self.logger.info(f"[AI] Navigator: {self.navigator.get_status()}")
         
@@ -76,6 +82,7 @@ class SentinetController(app_manager.RyuApp):
         # =================================================================
         self.active_alerts = {}    # {(src, dst): expiry_timestamp}
         self.blocked_flows = set() # Set of (src, dst) tuples currently blocked
+        self.recent_paths = []     # Track recent Navigator paths
         
         # =================================================================
         # Start Background Threads  
@@ -120,6 +127,9 @@ class SentinetController(app_manager.RyuApp):
                 # Send topology to backend when first switch connects
                 if len(self.datapaths) == 1:
                     self._send_topology()
+                    # Re-initialize Navigator with topology (in case it failed earlier)
+                    if NAVIGATOR_ENABLED and not self.navigator.brain:
+                        self.navigator.initialize_topology(TOPOLOGY)
                     
         elif ev.state == DEAD_DISPATCHER:
             if dpid in self.datapaths:
@@ -166,19 +176,42 @@ class SentinetController(app_manager.RyuApp):
             self.logger.warning(f"[BLOCK] Dropping packet from blocked flow: {src_mac} -> {dst_mac}")
             return
         
-        # Determine output port
+        # Determine output port using L2 table (for reliable forwarding)
         if dst_mac in self.mac_to_port[dpid]:
             out_port = self.mac_to_port[dpid][dst_mac]
         else:
             # Unknown destination - use Navigator AI or flood
             out_port = self._get_output_port(dpid, src_mac, dst_mac, ofproto)
         
+        # PERIODIC NAVIGATOR CONSULTATION for UI visualization
+        # Even when we know the port, periodically ask Navigator for visualization
+        if NAVIGATOR_ENABLED and out_port != ofproto.OFPP_FLOOD:
+            import time
+            flow_key = (src_mac, dst_mac)
+            if not hasattr(self, '_last_nav_time'):
+                self._last_nav_time = {}
+            
+            current_time = time.time()
+            last_time = self._last_nav_time.get(flow_key, 0)
+            
+            # Consult Navigator every 5 seconds per flow (for UI visualization)
+            if current_time - last_time > 5:
+                self._last_nav_time[flow_key] = current_time
+                # Call Navigator and send to UI (but still use L2 port for actual routing)
+                self._get_output_port(dpid, src_mac, dst_mac, ofproto)
+        
         actions = [parser.OFPActionOutput(out_port)]
         
-        # Install flow if we know the destination
+        # Install flow with short timeout when Navigator enabled
+        # This forces re-evaluation of path when traffic patterns change
         if out_port != ofproto.OFPP_FLOOD:
             match = parser.OFPMatch(in_port=in_port, eth_dst=dst_mac, eth_src=src_mac)
-            self._add_flow(datapath, 1, match, actions)
+            
+            if NAVIGATOR_ENABLED:
+                # Short timeout for dynamic routing - flows expire, Navigator re-evaluates
+                self._add_flow(datapath, 1, match, actions, idle_timeout=5)
+            else:
+                self._add_flow(datapath, 1, match, actions)
         
         # Send packet out
         data = None
@@ -212,10 +245,26 @@ class SentinetController(app_manager.RyuApp):
             path = self.navigator.get_path(src_mac, dst_mac, graph)
             
             if path:
+                # Send route to backend for UI visualization immediately when path is found
+                if BACKEND_ENABLED:
+                    self.logger.info(f"[NAVIGATOR] 🛤️ Path selected: {' → '.join(path)}")
+                    self.backend.send_route({
+                        "src_mac": src_mac,
+                        "dst_mac": dst_mac,
+                        "path": path
+                    })
+                
                 out_port = self._path_to_port(dpid, path, dst_mac)
                 if out_port is not None:
-                    self.logger.debug(f"[NAVIGATOR] Path {path}, using port {out_port}")
+                    self.logger.info(f"[NAVIGATOR] Using port {out_port} for path {path}")
                     return out_port
+                else:
+                    self.logger.warning(f"[NAVIGATOR] Could not map path {path} to port for dpid={dpid}")
+                
+                path_str = f"{src_mac} -> {' -> '.join(path)}"
+                self.recent_paths.append(path_str)
+                if len(self.recent_paths) > 10:
+                    self.recent_paths.pop(0)
         
         # Fallback: flood to all ports
         return ofproto.OFPP_FLOOD
@@ -401,6 +450,12 @@ class SentinetController(app_manager.RyuApp):
             for dpid, dp in self.datapaths.items():
                 self._request_stats(dp)
             
+            if NAVIGATOR_ENABLED:
+                status = self.navigator.get_status()
+                self.logger.info(f"[NAVIGATOR] Status: {status}")
+                if self.recent_paths:
+                    self.logger.info(f"[NAVIGATOR] Recent paths: {', '.join(self.recent_paths[-5:])}")
+            
             hub.sleep(POLL_INTERVAL)
     
     def _request_stats(self, datapath):
@@ -420,9 +475,49 @@ class SentinetController(app_manager.RyuApp):
         host_flows = [flow for flow in body if flow.priority == 1]
         
         # Format flows for processing
+        # Format flows for processing
         formatted_flows = []
         for stat in host_flows:
             flow_data = format_flow_for_ai(stat, dpid, timestamp)
+            
+            # --- FIX: Calculate Instant PPS (Delta) instead of Lifetime Average ---
+            
+            # Key to identify the unique flow
+            src = stat.match['eth_src']
+            dst = stat.match['eth_dst']
+            key = (dpid, src, dst)
+            
+            current_packets = stat.packet_count
+            current_bytes = stat.byte_count
+            current_time = timestamp
+            
+            pps = 0.0
+            bps = 0.0
+            
+            if key in self.prev_stats:
+                prev_packets, prev_bytes, prev_time = self.prev_stats[key]
+                
+                delta_packets = current_packets - prev_packets
+                delta_bytes = current_bytes - prev_bytes
+                delta_time = current_time - prev_time
+                
+                if delta_time > 0:
+                    pps = delta_packets / delta_time
+                    bps = (delta_bytes * 8) / delta_time
+                    
+                    # Ensure non-negative (counters might vary if switch sends out-of-order stats, though unlikely in single thread)
+                    pps = max(0.0, pps)
+                    bps = max(0.0, bps)
+            
+            # Update history
+            self.prev_stats[key] = (current_packets, current_bytes, current_time)
+            
+            # Override the "Lifetime" stats from format_flow_for_ai
+            flow_data['pps'] = pps
+            flow_data['bps'] = bps
+            
+            # -------------------------------------------------------------
+            
             formatted_flows.append(flow_data)
             
             # Run through Sentinel AI
@@ -433,6 +528,42 @@ class SentinetController(app_manager.RyuApp):
         
         # Send to backend
         self._send_stats_to_backend(dpid, formatted_flows)
+        
+        # Update Navigator AI with link utilization (for Q-Learning)
+        if NAVIGATOR_ENABLED:
+            link_stats = self._calculate_link_utilization()
+            self.navigator.update_link_stats(link_stats)
+            
+            # PERIODIC ROUTE VISUALIZATION for UI
+            # Every 5 seconds, pick a random active flow and show its Navigator route
+            import time
+            if not hasattr(self, '_last_route_viz_time'):
+                self._last_route_viz_time = 0
+            
+            current_time = time.time()
+            if current_time - self._last_route_viz_time > 5 and formatted_flows:
+                self._last_route_viz_time = current_time
+                
+                # Pick a random flow to visualize
+                import random
+                sample_flow = random.choice(formatted_flows)
+                src_mac = sample_flow['src_mac']
+                dst_mac = sample_flow['dst_mac']
+                
+                # Get Navigator path for this flow
+                graph = self.get_network_graph()
+                path = self.navigator.get_path(src_mac, dst_mac, graph)
+                
+                if path and len(path) > 1:
+                    self.logger.info(f"[NAVIGATOR] 🛤️ Visualizing route: {' → '.join(path)}")
+                    
+                    # Send to backend for UI
+                    if BACKEND_ENABLED:
+                        self.backend.send_route({
+                            "src_mac": src_mac,
+                            "dst_mac": dst_mac,
+                            "path": path
+                        })
         
         # Log to CSV if enabled
         if CSV_LOGGING:
@@ -463,9 +594,23 @@ class SentinetController(app_manager.RyuApp):
             return
         
         # Run prediction
-        is_attack = self.sentinel.predict(pps, bps, avg_pkt_size)
+        prediction_result = self.sentinel.predict(pps, bps, avg_pkt_size)
+        
+        # Handle Dictionary vs Boolean return
+        is_attack = False
+        attack_type = "Unknown"
+        confidence = 0.0
+
+        if isinstance(prediction_result, dict):
+            is_attack = prediction_result.get('is_threat', False)
+            attack_type = prediction_result.get('attack_type', "DDoS")
+            confidence = prediction_result.get('confidence', 0.0)
+        else:
+            is_attack = bool(prediction_result)
         
         if is_attack:
+            # Add the type to flow_data so the handler can print it
+            flow_data['attack_type'] = attack_type 
             self._handle_attack_detected(flow_data)
     
     def _handle_attack_detected(self, flow_data: dict):
@@ -486,7 +631,7 @@ class SentinetController(app_manager.RyuApp):
         # Set alert cooldown
         self.active_alerts[alert_key] = time.time() + ALERT_COOLDOWN
         
-        self.logger.error(f"[ATTACK] DDoS detected: {src_mac} -> {dst_mac}")
+        self.logger.error(f"[ATTACK] {flow_data.get('attack_type', 'DDoS')} detected: {src_mac} -> {dst_mac}")
         self.logger.error(f"[ATTACK] Stats: PPS={flow_data['pps']:.2f}, BPS={flow_data['bps']:.2f}")
         
         # Block the flow
